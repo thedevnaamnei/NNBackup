@@ -84,10 +84,11 @@ jobs:
           {{/each}}
           </html>
           HTML
-          cargo fetch --locked --target x86_64-unknown-linux-gnu --target x86_64-pc-windows-msvc
+          cargo fetch --locked
           "$cargo_about" generate --workspace --locked --offline --fail -c "$RUNNER_TEMP/about.toml" \
             -o "$RUNNER_TEMP/THIRD-PARTY-NOTICES.html" "$RUNNER_TEMP/notices.hbs"
           grep -q 'option-ext 0.2.0' "$RUNNER_TEMP/THIRD-PARTY-NOTICES.html"
+          grep -q 'Iced contributors' "$RUNNER_TEMP/THIRD-PARTY-NOTICES.html"
 
       - name: Package and inspect the release archives
         run: |
