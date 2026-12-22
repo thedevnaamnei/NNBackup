@@ -1,0 +1,159 @@
+name: Attach release candidate archives
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release candidate tag
+        type: string
+        required: true
+      build_run:
+        description: Successful optimized Build and test run ID
+        type: string
+        required: true
+      draft:
+        description: Existing GitHub prerelease draft ID
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ inputs.tag }}
+      BUILD_RUN: ${{ inputs.build_run }}
+      DRAFT: ${{ inputs.draft }}
+    steps:
+      - name: Check the workflow inputs
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ ]]
+          [[ "$DRAFT" =~ ^[0-9]+$ ]]
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Download binaries from the matching successful build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          gh run view "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --json headSha,conclusion,event,workflowName |
+            jq -e --arg sha "$commit" '.headSha == $sha and .conclusion == "success" and .event == "workflow_dispatch" and .workflowName == "Build and test"'
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'nnbackup-*-x64' --dir "$RUNNER_TEMP/builds"
+          chmod 755 "$RUNNER_TEMP/builds/nnbackup-ubuntu-24.04-x64/nnbackup-service"
+          test "$("$RUNNER_TEMP/builds/nnbackup-ubuntu-24.04-x64/nnbackup-service" --version)" = "nnbackup-service ${TAG#v}"
+
+      - name: Generate third-party notices
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          tool_archive="$RUNNER_TEMP/cargo-about.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 -o "$tool_archive" \
+            https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
+          echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  $tool_archive" | sha256sum --check
+          tar -xf "$tool_archive" -C "$RUNNER_TEMP"
+          cargo_about=$(find "$RUNNER_TEMP" -name cargo-about -type f -print -quit)
+          cat > "$RUNNER_TEMP/about.toml" <<'TOML'
+          accepted = ["Apache-2.0", "MIT", "MPL-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "BSL-1.0", "Unlicense", "0BSD", "Apache-2.0 WITH LLVM-exception"]
+          targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+          ignore-dev-dependencies = true
+          ignore-build-dependencies = true
+          private = { ignore = true }
+          TOML
+          cat > "$RUNNER_TEMP/notices.hbs" <<'HTML'
+          <!doctype html><html lang="en"><meta charset="utf-8">
+          <title>NNBackup third-party notices</title>
+          <style>body{font:16px system-ui;margin:2rem auto;max-width:60rem}pre{white-space:pre-wrap}</style>
+          <h1>NNBackup third-party notices</h1>
+          {{#each licenses}}
+          <h2>{{name}}</h2>
+          <ul>{{#each used_by}}<li>{{crate.name}} {{crate.version}}</li>{{/each}}</ul>
+          <pre>{{text}}</pre>
+          {{/each}}
+          </html>
+          HTML
+          cargo fetch --locked --target x86_64-unknown-linux-gnu --target x86_64-pc-windows-msvc
+          "$cargo_about" generate --workspace --locked --offline --fail -c "$RUNNER_TEMP/about.toml" \
+            -o "$RUNNER_TEMP/THIRD-PARTY-NOTICES.html" "$RUNNER_TEMP/notices.hbs"
+          grep -q 'option-ext 0.2.0' "$RUNNER_TEMP/THIRD-PARTY-NOTICES.html"
+
+      - name: Package and inspect the release archives
+        run: |
+          commit=$(git rev-parse HEAD)
+          package_root="$RUNNER_TEMP/archives"
+          mkdir "$package_root"
+          mpl_source=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/cache" -name option-ext-0.2.0.crate -print -quit)
+          expected=$(python3 -c 'import tomllib; print(next(p["checksum"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "option-ext" and p["version"] == "0.2.0"))')
+          echo "$expected  $mpl_source" | sha256sum --check
+          for platform in windows linux; do
+            name="nnbackup-$TAG-$platform-x64"
+            stage="$package_root/$name"
+            mkdir -p "$stage/third-party-source"
+            cp "$mpl_source" "$stage/third-party-source/"
+            cp "$RUNNER_TEMP/THIRD-PARTY-NOTICES.html" "$stage/"
+            cp LICENSE "$stage/DOCUMENTATION-LICENSE.txt"
+            if [[ "$platform" == windows ]]; then
+              cp "$RUNNER_TEMP"/builds/nnbackup-windows-2022-x64/nnbackup-{gui,service}.exe "$stage/"
+              launcher='nnbackup-gui.exe'
+            else
+              install -m 755 "$RUNNER_TEMP"/builds/nnbackup-ubuntu-24.04-x64/nnbackup-{gui,service} "$stage/"
+              launcher='./nnbackup-gui'
+            fi
+            cat > "$stage/README.txt" <<README
+          NNBackup $TAG
+          Portable $platform x64 release candidate by Sayantan Bakshi
+          Built from commit $commit
+
+          Extract the archive, keep both executables in the same directory, and open
+          $launcher. Select Start service in the desktop app.
+          https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/usage.md
+
+          Third-party notices are in THIRD-PARTY-NOTICES.html.
+          The unmodified option-ext 0.2.0 source under MPL-2.0 is provided
+          in third-party-source/option-ext-0.2.0.crate and at
+          https://crates.io/crates/option-ext/0.2.0.
+          README
+            if [[ "$platform" == windows ]]; then
+              (cd "$package_root"; zip -q -r "$name.zip" "$name"; unzip -tq "$name.zip")
+            else
+              tar -czf "$package_root/$name.tar.gz" -C "$package_root" "$name"
+              tar -tzf "$package_root/$name.tar.gz"
+            fi
+          done
+          cd "$package_root"
+          sha256sum "nnbackup-$TAG-windows-x64.zip" "nnbackup-$TAG-linux-x64.tar.gz" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+
+      - name: Attach verified assets to the existing draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT" |
+            jq -e --arg tag "$TAG" '.draft and .prerelease and .tag_name == $tag'
+          cd "$RUNNER_TEMP/archives"
+          for name in "nnbackup-$TAG-windows-x64.zip" "nnbackup-$TAG-linux-x64.tar.gz" SHA256SUMS.txt; do
+            digest="sha256:$(sha256sum "$name" | cut -d ' ' -f 1)"
+            existing=$(gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT/assets" |
+              jq -r --arg name "$name" '.[] | select(.name == $name) | .digest')
+            if [[ -n "$existing" ]]; then
+              test "$existing" = "$digest"
+              continue
+            fi
+            curl --fail --silent --show-error --request POST \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'Content-Type: application/octet-stream' --data-binary "@$name" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$DRAFT/assets?name=$name" |
+              jq -e --arg name "$name" --arg digest "$digest" '.name == $name and .digest == $digest and .state == "uploaded"'
+          done
