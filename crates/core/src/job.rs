@@ -4,6 +4,7 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
 const FORMAT_VERSION: u32 = 1;
@@ -80,6 +81,8 @@ pub struct Job {
     pub destination_kind: DestinationKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshSettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
 }
 
 impl Job {
@@ -98,6 +101,7 @@ impl Job {
             destination,
             destination_kind,
             ssh: None,
+            exclude: Vec::new(),
         }
     }
 
@@ -139,7 +143,22 @@ impl Job {
                 "SSH connection settings require an SSH destination"
             );
         }
+        self.exclusions()?;
         Ok(())
+    }
+
+    pub fn exclusions(&self) -> Result<GlobSet> {
+        let mut set = GlobSetBuilder::new();
+        for pattern in &self.exclude {
+            set.add(
+                GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .backslash_escape(false)
+                    .build()
+                    .with_context(|| format!("invalid exclusion pattern {pattern:?}"))?,
+            );
+        }
+        set.build().context("compile file exclusion rules")
     }
 
     pub fn to_toml(&self) -> Result<String> {

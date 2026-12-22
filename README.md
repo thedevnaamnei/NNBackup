@@ -20,6 +20,8 @@ Install stable Rust with Cargo. From the repository root, build both executables
 - Enter a positive interval in minutes to run the saved job automatically while the service is running. Leave the interval blank for manual backups. The background service keeps running when the GUI closes. The prototype stores one job per user.
 - For terminal logs, start the service with `cargo run --locked -p nnbackup-service -- run` before opening the GUI. Press Ctrl+C to shut it down after the current operation.
 
+**Simple** offers folder pickers and common schedules. **Advanced** lets you enter an exact interval, configure SSH connection details, and exclude files or folders with one source-relative glob per line, such as `**/*.tmp`. Switch tabs while editing the same job. NNBackup remembers the last tab for your account.
+
 For managed startup, the [example systemd user unit](packaging/linux/systemd/nnbackup.service) supervises the executable at `/usr/bin/nnbackup-service`. The Windows Service Control Manager entry point is `nnbackup-service --service`, registered as `NNBackup`. The service uses the job store of the account it runs under. Run the GUI and the prototype service under the same account to share settings.
 
 On Linux, the [desktop launcher](packaging/linux/nnbackup.desktop) uses the SVG as `hicolor/scalable/apps/nnbackup.svg` under the install prefix's `share/icons` directory. Windows builds embed the multi-size ICO in the GUI executable.

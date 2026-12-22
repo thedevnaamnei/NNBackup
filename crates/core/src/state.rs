@@ -36,11 +36,20 @@ pub struct Report {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct State {
+    #[serde(default)]
+    pub gui_mode: GuiMode,
     pub settings: Option<Settings>,
     pub next_run: Option<u64>,
     pub pending: Option<Operation>,
     pub active: Option<Operation>,
     pub last_report: Option<Report>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum GuiMode {
+    #[default]
+    Simple,
+    Advanced,
 }
 
 impl State {
@@ -90,6 +99,13 @@ impl Store {
         let lock = self.open_lock("state.lock")?;
         lock.lock_shared().context("read lock for backup state")?;
         self.load_unlocked()
+    }
+
+    pub fn remember_mode(&self, mode: GuiMode) -> Result<()> {
+        self.update(|state| {
+            state.gui_mode = mode;
+            Ok(())
+        })
     }
 
     pub fn save(&self, settings: Settings) -> Result<State> {
@@ -244,6 +260,18 @@ pub fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_the_last_tab_without_changing_job_requests() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_owned())?;
+        assert_eq!(store.load()?.gui_mode, GuiMode::Simple);
+        store.remember_mode(GuiMode::Advanced)?;
+        let reopened = Store::open(directory.path().to_owned())?;
+        assert_eq!(reopened.load()?.gui_mode, GuiMode::Advanced);
+        assert!(!reopened.load()?.busy());
+        Ok(())
+    }
 
     #[test]
     fn a_due_backup_runs_once_and_reschedules_after_completion() -> Result<()> {

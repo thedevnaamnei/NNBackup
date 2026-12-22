@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use globset::GlobSet;
 use nnbackup_core::{DestinationKind, Job};
 use walkdir::WalkDir;
 
@@ -59,9 +60,10 @@ fn copy_snapshot(job: &Job, base: &Path, config: &str) -> Result<PathBuf> {
             )
         })?;
 
+    let exclusions = job.exclusions()?;
     for (index, source) in paths.sources.iter().enumerate() {
         let folder = staging.path().join(format!("source-{}", index + 1));
-        copy_tree(source, &folder)?;
+        copy_tree(source, &folder, &exclusions)?;
     }
     fs::write(staging.path().join("job.toml"), config).context("save snapshot job file")?;
 
@@ -144,8 +146,8 @@ fn resolve_directory(base: &Path, path: &Path) -> Result<PathBuf> {
     Ok(directory)
 }
 
-fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
-    for entry in entries(source) {
+fn copy_tree(source: &Path, destination: &Path, exclusions: &GlobSet) -> Result<()> {
+    for entry in entries(source, exclusions) {
         let entry = entry?;
         let target = destination.join(&entry.relative);
         if entry.directory {
@@ -171,10 +173,20 @@ pub struct Entry {
     pub directory: bool,
 }
 
-pub fn entries(source: &Path) -> impl Iterator<Item = Result<Entry>> + '_ {
+pub fn entries<'a>(
+    source: &'a Path,
+    exclusions: &'a GlobSet,
+) -> impl Iterator<Item = Result<Entry>> + 'a {
     WalkDir::new(source)
         .follow_links(false)
         .into_iter()
+        .filter_entry(move |entry| {
+            entry.depth() == 0
+                || entry
+                    .path()
+                    .strip_prefix(source)
+                    .is_ok_and(|relative| !exclusions.is_match(relative))
+        })
         .map(move |entry| {
             let path = entry
                 .with_context(|| format!("read source tree {}", source.display()))?

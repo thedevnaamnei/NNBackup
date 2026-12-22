@@ -4,6 +4,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use globset::GlobSet;
 use nnbackup_core::{Job, SshSettings};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpString};
@@ -18,7 +19,7 @@ const SSH_STAGE_PREFIX: &str = "nnbackup-ssh-";
 pub fn run(job: &Job, sources: &[PathBuf], config: &str) -> Result<String> {
     runtime()?.block_on(async {
         let mut connection = Connection::open(job).await?;
-        let result = connection.upload(sources, config).await;
+        let result = connection.upload(sources, config, &job.exclusions()?).await;
         connection.close().await;
         let snapshot = result?;
         let settings = job
@@ -135,7 +136,12 @@ impl Connection {
         removed.context("remove the remote destination test file")
     }
 
-    async fn upload(&self, sources: &[PathBuf], config: &str) -> Result<SftpString> {
+    async fn upload(
+        &self,
+        sources: &[PathBuf],
+        config: &str,
+        exclusions: &GlobSet,
+    ) -> Result<SftpString> {
         let stage = self.root.join(format!(".nnbackup-partial-{}", self.id));
         self.session
             .create_dir(stage.clone())
@@ -143,7 +149,7 @@ impl Connection {
             .with_context(|| format!("create remote staging folder {stage}"))?;
         let mut created = vec![(stage.clone(), true)];
         let result = self
-            .upload_snapshot(&stage, sources, config, &mut created)
+            .upload_snapshot(&stage, sources, config, exclusions, &mut created)
             .await;
         if result.is_err() {
             let _ = timeout(Duration::from_secs(10), async {
@@ -165,11 +171,12 @@ impl Connection {
         stage: &SftpString,
         sources: &[PathBuf],
         config: &str,
+        exclusions: &GlobSet,
         created: &mut Vec<(SftpString, bool)>,
     ) -> Result<SftpString> {
         for (index, source) in sources.iter().enumerate() {
             let target = stage.join(format!("source-{}", index + 1));
-            for entry in backup::entries(source) {
+            for entry in backup::entries(source, exclusions) {
                 let entry = entry?;
                 let remote = join_relative(&target, &entry.relative)?;
                 if entry.directory {
