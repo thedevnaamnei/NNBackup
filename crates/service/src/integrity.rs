@@ -86,14 +86,12 @@ impl NativePath {
         #[cfg(windows)]
         let name = {
             use std::os::windows::ffi::OsStringExt;
-            ensure!(
-                self.0.len().is_multiple_of(2),
-                "an encoded file name is invalid"
-            );
-            let wide = self
-                .0
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            let (pairs, remainder) = self.0.as_chunks::<2>();
+            ensure!(remainder.is_empty(), "an encoded file name is invalid");
+            let wide = pairs
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect::<Vec<_>>();
             OsString::from_wide(&wide)
         };
