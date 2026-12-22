@@ -22,6 +22,14 @@ Install stable Rust with Cargo. From the repository root, build both executables
 
 **Simple** offers folder pickers and common schedules. **Advanced** lets you enter an exact interval, configure SSH connection details, and exclude files or folders with one source-relative glob per line, such as `**/*.tmp`. Switch tabs while editing the same job. NNBackup remembers the last tab for your account.
 
+### Verify backups and recover files
+
+In **Advanced**, turn on **Verify stored data after copying** to read files back and check their contents before publishing the snapshot. New backups record file checksums. Run a backup through the service once to make it available for recovery.
+
+Use **Repair from backup** to check the tracked folders against the last completed backup for this job. To run the same check at every service startup, enable **Restore missing files when the service starts** and save the job. This opt-in setting can also restore files you deleted intentionally. Enable **Save separate recovery copies** to compare changed or unreadable files with their backed-up versions. Recovery copies appear beside the originals with a `.nnbackup-recovered-backup-*` suffix. Review them before replacing an original yourself.
+
+Recovery checks the stored manifest and each file before publishing it. The source filesystem must support hard links for safe publication without overwriting existing files. Snapshots created before integrity tracking can still be restored by copying files manually.
+
 For managed startup, the [example systemd user unit](packaging/linux/systemd/nnbackup.service) supervises the executable at `/usr/bin/nnbackup-service`. The Windows Service Control Manager entry point is `nnbackup-service --service`, registered as `NNBackup`. The service uses the job store of the account it runs under. Run the GUI and the prototype service under the same account to share settings.
 
 On Linux, the [desktop launcher](packaging/linux/nnbackup.desktop) uses the SVG as `hicolor/scalable/apps/nnbackup.svg` under the install prefix's `share/icons` directory. Windows builds embed the multi-size ICO in the GUI executable.

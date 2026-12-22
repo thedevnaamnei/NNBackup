@@ -5,7 +5,9 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 
 mod backup;
+mod integrity;
 mod nas;
+mod recovery;
 mod ssh;
 #[cfg(windows)]
 mod windows;
@@ -31,7 +33,7 @@ fn main() -> ExitCode {
         }
         (Some(command), Some(job), None) if command == "backup" => {
             match backup::run_file(Path::new(job)) {
-                Ok(snapshot) => println!("Backup saved to {snapshot}"),
+                Ok(snapshot) => println!("Backup saved to {}", snapshot.location),
                 Err(error) => {
                     eprintln!("nnbackup-service: {error:#}");
                     return ExitCode::FAILURE;

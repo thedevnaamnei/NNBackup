@@ -28,7 +28,7 @@ impl fmt::Display for DestinationKind {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SshSettings {
     pub host: String,
@@ -83,6 +83,8 @@ pub struct Job {
     pub ssh: Option<SshSettings>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    #[serde(default)]
+    pub verify_copy: bool,
 }
 
 impl Job {
@@ -102,6 +104,7 @@ impl Job {
             destination_kind,
             ssh: None,
             exclude: Vec::new(),
+            verify_copy: false,
         }
     }
 
@@ -159,6 +162,13 @@ impl Job {
             );
         }
         set.build().context("compile file exclusion rules")
+    }
+
+    pub fn same_locations(&self, other: &Self) -> bool {
+        self.sources == other.sources
+            && self.destination == other.destination
+            && self.destination_kind == other.destination_kind
+            && self.ssh == other.ssh
     }
 
     pub fn to_toml(&self) -> Result<String> {

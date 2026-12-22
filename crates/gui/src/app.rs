@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use iced::widget::{
-    button, column, container, pick_list, row, scrollable, text, text_editor, text_input,
+    button, checkbox, column, container, pick_list, row, scrollable, text, text_editor, text_input,
 };
 use iced::{Alignment, Element, Fill, Subscription, Task, time};
 use nnbackup_core::{
-    DestinationKind, GuiMode, Job, Operation, Settings, SshSettings, State, Store, now,
+    DestinationKind, GuiMode, Job, Operation, RecoveryOptions, Settings, SshSettings, State, Store,
+    now,
 };
 
 #[derive(Clone, Debug)]
@@ -26,6 +27,9 @@ pub enum Message {
     DestinationKind(DestinationKind),
     Ssh(SshField, String),
     Interval(String),
+    VerifyBackup(bool),
+    RepairOnStart(bool),
+    ReviewChanges(bool),
     Save,
     Run(Operation),
     StartService,
@@ -162,6 +166,8 @@ pub struct App {
     destination_kind: DestinationKind,
     ssh: SshInputs,
     interval: String,
+    verify_backup: bool,
+    recovery: RecoveryOptions,
     dirty: bool,
     running: bool,
     child: Option<Child>,
@@ -181,6 +187,8 @@ impl App {
             destination_kind: DestinationKind::Local,
             ssh: SshInputs::default(),
             interval: String::new(),
+            verify_backup: false,
+            recovery: RecoveryOptions::default(),
             dirty: false,
             running: false,
             child: None,
@@ -278,6 +286,21 @@ impl App {
                 self.dirty = true;
                 return Task::none();
             }
+            Message::VerifyBackup(enabled) => {
+                self.verify_backup = enabled;
+                self.dirty = true;
+                return Task::none();
+            }
+            Message::RepairOnStart(enabled) => {
+                self.recovery.on_start = enabled;
+                self.dirty = true;
+                return Task::none();
+            }
+            Message::ReviewChanges(enabled) => {
+                self.recovery.review_changes = enabled;
+                self.dirty = true;
+                return Task::none();
+            }
             Message::Refresh => {
                 self.refresh();
                 return Task::none();
@@ -336,9 +359,11 @@ impl App {
         if self.destination_kind == DestinationKind::Ssh {
             job.ssh = Some(self.ssh.settings()?);
         }
+        job.verify_copy = self.verify_backup;
         self.state = self.store.save(Settings {
             job,
             interval_minutes,
+            recovery: self.recovery,
         })?;
         self.dirty = false;
         self.notice = Some("Backup job saved.".into());
@@ -400,6 +425,8 @@ impl App {
                         .interval_minutes
                         .map(|minutes| minutes.to_string())
                         .unwrap_or_default();
+                    self.verify_backup = settings.job.verify_copy;
+                    self.recovery = settings.recovery;
                 }
                 self.state = state;
             }
@@ -487,6 +514,28 @@ impl App {
                         .placeholder("One source-relative pattern per line, e.g. **/*.tmp")
                         .height(82)
                         .on_action(Message::Exclude),
+                    checkbox(self.verify_backup)
+                        .label("Verify stored data after copying")
+                        .on_toggle(Message::VerifyBackup),
+                    text("File recovery").size(20),
+                    checkbox(self.recovery.on_start)
+                        .label("Restore missing files when the service starts")
+                        .on_toggle(Message::RepairOnStart),
+                    checkbox(self.recovery.review_changes)
+                        .label("Save separate recovery copies for changed or unreadable files")
+                        .on_toggle(Message::ReviewChanges),
+                    text(if self.state.repair_available() {
+                        "Recovery uses the last successful backup. Existing files are preserved."
+                    } else {
+                        "Run a new backup for this job to make recovery available."
+                    })
+                    .size(14),
+                    button("Repair from backup")
+                        .style(button::secondary)
+                        .on_press_maybe(
+                            (ready && self.state.repair_available())
+                                .then_some(Message::Run(Operation::Repair))
+                        ),
                 ]
                 .spacing(10),
             );
@@ -534,6 +583,7 @@ impl App {
             activity = activity.push(text(match operation {
                 Operation::CheckDestination => "Testing destination…",
                 Operation::Backup => "Running backup…",
+                Operation::Repair => "Checking files against the last backup…",
             }));
         } else if self.state.pending.is_some() {
             activity = activity.push(text("Waiting for the service…"));
@@ -549,8 +599,22 @@ impl App {
                 (Operation::Backup, false) => "Last backup failed",
                 (Operation::CheckDestination, true) => "Destination test passed",
                 (Operation::CheckDestination, false) => "Destination test failed",
+                (Operation::Repair, true) => "Recovery completed",
+                (Operation::Repair, false) => "Recovery needs attention",
             };
             activity = activity.push(text(label)).push(text(&report.message));
+        }
+        if advanced
+            && self
+                .state
+                .last_report
+                .as_ref()
+                .is_some_and(|report| report.operation != Operation::Repair)
+            && let Some(report) = &self.state.last_repair
+        {
+            activity = activity
+                .push(text("Last recovery"))
+                .push(text(&report.message));
         }
         if activity_has_no_entries(&self.state) {
             activity = activity.push(text("No operations yet."));

@@ -4,22 +4,21 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use globset::GlobSet;
-use nnbackup_core::{Job, SshSettings};
+use nnbackup_core::{Job, SnapshotReceipt, SshSettings};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpString};
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use crate::backup;
+use crate::{backup, integrity, recovery};
 
 const SSH_STAGE_PREFIX: &str = "nnbackup-ssh-";
 
-pub fn run(job: &Job, sources: &[PathBuf], config: &str) -> Result<String> {
+pub fn run(job: &Job, sources: &[PathBuf], config: &str) -> Result<backup::SavedSnapshot> {
     runtime()?.block_on(async {
         let mut connection = Connection::open(job).await?;
-        let result = connection.upload(sources, config, &job.exclusions()?).await;
+        let result = connection.upload(job, sources, config).await;
         connection.close().await;
         let snapshot = result?;
         let settings = job
@@ -31,11 +30,82 @@ pub fn run(job: &Job, sources: &[PathBuf], config: &str) -> Result<String> {
         } else {
             settings.host.clone()
         };
-        Ok(format!(
+        let location = format!(
             "sftp://{}@{}:{}{}",
-            settings.username, host, settings.port, snapshot
+            settings.username, host, settings.port, snapshot.path
+        );
+        Ok(backup::SavedSnapshot::new(
+            job,
+            snapshot.name,
+            location,
+            &snapshot.manifest,
         ))
     })
+}
+
+pub fn repair(
+    job: &Job,
+    snapshot: &SnapshotReceipt,
+    review_changes: bool,
+) -> Result<recovery::Outcome> {
+    runtime()?.block_on(async {
+        let mut connection = Connection::open(job).await?;
+        let root = connection.root.join(&snapshot.name);
+        let reader = RemoteSnapshot {
+            session: &connection.session,
+            root,
+        };
+        let result = recovery::restore(&reader, job, snapshot, review_changes).await;
+        connection.close().await;
+        result
+    })
+}
+
+struct RemoteSnapshot<'a> {
+    session: &'a SftpSession,
+    root: SftpString,
+}
+
+impl recovery::SnapshotReader for RemoteSnapshot<'_> {
+    type File = russh_sftp::client::fs::File;
+
+    async fn open(&self, relative: &Path) -> Result<Self::File> {
+        ensure!(
+            self.session
+                .symlink_metadata(self.root.clone())
+                .await?
+                .is_dir(),
+            "the remote snapshot is not a regular directory"
+        );
+        let mut path = self.root.clone();
+        let mut components = relative.components().peekable();
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else {
+                bail!("unsafe remote recovery path")
+            };
+            let name = name
+                .to_str()
+                .context("remote recovery path must use UTF-8")?;
+            ensure!(!name.contains('\\'), "unsafe remote recovery path");
+            path = path.join(name);
+            let metadata = self.session.symlink_metadata(path.clone()).await?;
+            if components.peek().is_some() {
+                ensure!(
+                    metadata.is_dir(),
+                    "remote recovery folder is not a regular directory"
+                );
+            } else {
+                ensure!(
+                    metadata.is_regular(),
+                    "remote recovery data is not a regular file"
+                );
+            }
+        }
+        self.session
+            .open(path)
+            .await
+            .context("read remote snapshot file")
+    }
 }
 
 pub fn check_destination(job: &Job) -> Result<()> {
@@ -60,6 +130,12 @@ struct Connection {
     _files: tempfile::TempDir,
     root: SftpString,
     id: String,
+}
+
+struct Published {
+    name: String,
+    path: SftpString,
+    manifest: Vec<u8>,
 }
 
 impl Connection {
@@ -136,12 +212,7 @@ impl Connection {
         removed.context("remove the remote destination test file")
     }
 
-    async fn upload(
-        &self,
-        sources: &[PathBuf],
-        config: &str,
-        exclusions: &GlobSet,
-    ) -> Result<SftpString> {
+    async fn upload(&self, job: &Job, sources: &[PathBuf], config: &str) -> Result<Published> {
         let stage = self.root.join(format!(".nnbackup-partial-{}", self.id));
         self.session
             .create_dir(stage.clone())
@@ -149,7 +220,7 @@ impl Connection {
             .with_context(|| format!("create remote staging folder {stage}"))?;
         let mut created = vec![(stage.clone(), true)];
         let result = self
-            .upload_snapshot(&stage, sources, config, exclusions, &mut created)
+            .upload_snapshot(&stage, job, sources, config, &mut created)
             .await;
         if result.is_err() {
             let _ = timeout(Duration::from_secs(10), async {
@@ -169,14 +240,16 @@ impl Connection {
     async fn upload_snapshot(
         &self,
         stage: &SftpString,
+        job: &Job,
         sources: &[PathBuf],
         config: &str,
-        exclusions: &GlobSet,
         created: &mut Vec<(SftpString, bool)>,
-    ) -> Result<SftpString> {
+    ) -> Result<Published> {
+        let exclusions = job.exclusions()?;
+        let mut manifest = integrity::Manifest::new(sources);
         for (index, source) in sources.iter().enumerate() {
             let target = stage.join(format!("source-{}", index + 1));
-            for entry in backup::entries(source, exclusions) {
+            for entry in backup::entries(source, &exclusions) {
                 let entry = entry?;
                 let remote = join_relative(&target, &entry.relative)?;
                 if entry.directory {
@@ -185,33 +258,58 @@ impl Connection {
                         .await
                         .with_context(|| format!("create remote folder {remote}"))?;
                     created.push((remote, true));
+                    manifest.push(index, &entry.relative, None);
                 } else {
                     let mut input = tokio::fs::File::open(&entry.path)
                         .await
                         .with_context(|| format!("open {}", entry.path.display()))?;
                     let mut output = self.create_file(&remote).await?;
                     created.push((remote.clone(), false));
-                    io::copy(&mut input, &mut output)
+                    let checksum = integrity::copy_async(&mut input, &mut output)
                         .await
                         .with_context(|| format!("upload {} to {remote}", entry.path.display()))?;
                     output
                         .shutdown()
                         .await
                         .with_context(|| format!("close remote file {remote}"))?;
+                    if job.verify_copy {
+                        let saved = integrity::copy_async(
+                            self.session.open(remote.clone()).await?,
+                            io::sink(),
+                        )
+                        .await?;
+                        ensure!(
+                            saved == checksum,
+                            "verify copied remote backup file {remote}"
+                        );
+                    }
+                    manifest.push(index, &entry.relative, Some(checksum));
                 }
             }
         }
 
-        let manifest = stage.join("job.toml");
-        let mut file = self.create_file(&manifest).await?;
-        created.push((manifest, false));
+        let job_file = stage.join("job.toml");
+        let mut file = self.create_file(&job_file).await?;
+        created.push((job_file, false));
         file.write_all(config.as_bytes())
             .await
             .context("write remote snapshot job file")?;
         file.shutdown()
             .await
             .context("close remote snapshot job file")?;
-        let snapshot = self.root.join(format!("backup-{}", self.id));
+        let manifest =
+            serde_json::to_vec(&manifest).context("encode snapshot integrity manifest")?;
+        let manifest_path = stage.join(integrity::MANIFEST);
+        let mut file = self.create_file(&manifest_path).await?;
+        created.push((manifest_path, false));
+        file.write_all(&manifest)
+            .await
+            .context("write remote integrity manifest")?;
+        file.shutdown()
+            .await
+            .context("close remote integrity manifest")?;
+        let name = format!("backup-{}", self.id);
+        let snapshot = self.root.join(&name);
         ensure!(
             !self.session.try_exists(snapshot.clone()).await?,
             "remote snapshot {snapshot} already exists"
@@ -220,7 +318,11 @@ impl Connection {
             .rename(stage.clone(), snapshot.clone())
             .await
             .with_context(|| format!("publish remote snapshot {snapshot}"))?;
-        Ok(snapshot)
+        Ok(Published {
+            name,
+            path: snapshot,
+            manifest,
+        })
     }
 
     async fn create_file(&self, remote: &SftpString) -> Result<russh_sftp::client::fs::File> {

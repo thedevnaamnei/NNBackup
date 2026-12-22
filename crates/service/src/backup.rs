@@ -5,14 +5,33 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use globset::GlobSet;
-use nnbackup_core::{DestinationKind, Job};
+use nnbackup_core::{DestinationKind, Job, SnapshotReceipt};
 use walkdir::WalkDir;
 
-use crate::{nas, ssh};
+use crate::{integrity, nas, recovery, ssh};
 
 const STAGING_PREFIX: &str = ".nnbackup-partial-";
 
-pub fn run_file(job_path: &Path) -> Result<String> {
+pub struct SavedSnapshot {
+    pub location: String,
+    pub receipt: SnapshotReceipt,
+}
+
+impl SavedSnapshot {
+    pub fn new(job: &Job, name: String, location: String, manifest: &[u8]) -> Self {
+        Self {
+            location,
+            receipt: SnapshotReceipt {
+                job: job.clone(),
+                name,
+                manifest_size: manifest.len() as u64,
+                manifest_digest: integrity::digest(manifest),
+            },
+        }
+    }
+}
+
+pub fn run_file(job_path: &Path) -> Result<SavedSnapshot> {
     let config = fs::read_to_string(job_path)
         .with_context(|| format!("read job file {}", job_path.display()))?;
     let job = Job::parse(&config)?;
@@ -20,15 +39,47 @@ pub fn run_file(job_path: &Path) -> Result<String> {
     run_config(&job, base, &config)
 }
 
-pub fn run(job: &Job) -> Result<String> {
+pub fn run(job: &Job) -> Result<SavedSnapshot> {
     run_config(job, Path::new("."), &job.to_toml()?)
 }
 
-fn run_config(job: &Job, base: &Path, config: &str) -> Result<String> {
+fn run_config(job: &Job, base: &Path, config: &str) -> Result<SavedSnapshot> {
     if job.destination_kind == DestinationKind::Ssh {
         return ssh::run(job, &resolve_sources(job, base)?, config);
     }
-    Ok(copy_snapshot(job, base, config)?.display().to_string())
+    copy_snapshot(job, base, config)
+}
+
+pub fn repair(
+    job: &Job,
+    snapshot: &SnapshotReceipt,
+    review_changes: bool,
+) -> Result<recovery::Outcome> {
+    use cap_fs_ext::DirExt;
+    use cap_std::{ambient_authority, fs::Dir};
+
+    ensure!(
+        job.same_locations(&snapshot.job),
+        "the backup belongs to a different source or destination"
+    );
+    ensure!(
+        recovery::valid_snapshot_name(&snapshot.name),
+        "invalid backup snapshot name"
+    );
+    if job.destination_kind == DestinationKind::Ssh {
+        return ssh::repair(job, snapshot, review_changes);
+    }
+    let destination = resolve_output(job, Path::new("."))?;
+    let root = Dir::open_ambient_dir(destination.root(), ambient_authority())
+        .context("open backup destination")?;
+    let source = recovery::FilesystemSnapshot(
+        root.open_dir_nofollow(&snapshot.name)
+            .context("open the last completed snapshot")?,
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(recovery::restore(&source, job, snapshot, review_changes))
 }
 
 pub fn check_destination(job: &Job) -> Result<()> {
@@ -37,10 +88,10 @@ pub fn check_destination(job: &Job) -> Result<()> {
         return ssh::check_destination(job);
     }
     let paths = resolve_paths(job, Path::new("."))?;
-    let destination = paths.destination.display();
+    let destination = paths.output.destination.display();
     let mut probe = tempfile::Builder::new()
         .prefix(".nnbackup-check-")
-        .tempfile_in(paths.output_root())
+        .tempfile_in(paths.output.root())
         .with_context(|| format!("create a test file in {destination}"))?;
     probe
         .write_all(b"NNBackup destination check")
@@ -48,24 +99,35 @@ pub fn check_destination(job: &Job) -> Result<()> {
     probe.close().context("remove destination test file")
 }
 
-fn copy_snapshot(job: &Job, base: &Path, config: &str) -> Result<PathBuf> {
+fn copy_snapshot(job: &Job, base: &Path, config: &str) -> Result<SavedSnapshot> {
     let paths = resolve_paths(job, base)?;
     let staging = tempfile::Builder::new()
         .prefix(STAGING_PREFIX)
-        .tempdir_in(paths.output_root())
+        .tempdir_in(paths.output.root())
         .with_context(|| {
             format!(
                 "create staging directory in {}",
-                paths.destination.display()
+                paths.output.destination.display()
             )
         })?;
 
     let exclusions = job.exclusions()?;
+    let mut manifest = integrity::Manifest::new(&paths.sources);
     for (index, source) in paths.sources.iter().enumerate() {
         let folder = staging.path().join(format!("source-{}", index + 1));
-        copy_tree(source, &folder, &exclusions)?;
+        copy_tree(
+            source,
+            &folder,
+            &exclusions,
+            job.verify_copy,
+            index,
+            &mut manifest,
+        )?;
     }
     fs::write(staging.path().join("job.toml"), config).context("save snapshot job file")?;
+    let manifest = serde_json::to_vec(&manifest).context("encode snapshot integrity manifest")?;
+    fs::write(staging.path().join(integrity::MANIFEST), &manifest)
+        .context("save snapshot integrity manifest")?;
 
     let id = staging
         .path()
@@ -74,8 +136,8 @@ fn copy_snapshot(job: &Job, base: &Path, config: &str) -> Result<PathBuf> {
         .and_then(|name| name.strip_prefix(STAGING_PREFIX))
         .context("identify staging directory")?;
     let name = format!("backup-{id}");
-    let snapshot = paths.output_root().join(&name);
-    let display_path = paths.destination.join(&name);
+    let snapshot = paths.output.root().join(&name);
+    let display_path = paths.output.destination.join(&name);
     ensure!(
         !snapshot.try_exists()?,
         "snapshot path {} already exists",
@@ -85,17 +147,26 @@ fn copy_snapshot(job: &Job, base: &Path, config: &str) -> Result<PathBuf> {
         .with_context(|| format!("publish snapshot {}", display_path.display()))?;
     let _ = staging.keep();
 
-    Ok(display_path)
+    Ok(SavedSnapshot::new(
+        job,
+        name,
+        display_path.display().to_string(),
+        &manifest,
+    ))
 }
 
 struct Paths {
     sources: Vec<PathBuf>,
+    output: Output,
+}
+
+struct Output {
     destination: PathBuf,
     share: Option<nas::Share>,
 }
 
-impl Paths {
-    fn output_root(&self) -> &Path {
+impl Output {
+    fn root(&self) -> &Path {
         self.share
             .as_ref()
             .map_or(&self.destination, |share| &share.root)
@@ -103,22 +174,26 @@ impl Paths {
 }
 
 fn resolve_paths(job: &Job, base: &Path) -> Result<Paths> {
+    let output = resolve_output(job, base)?;
+    let sources = resolve_sources(job, base)?;
+    for source in &sources {
+        ensure!(
+            !output.destination.starts_with(source),
+            "destination {} is inside source {}",
+            output.destination.display(),
+            source.display()
+        );
+    }
+    Ok(Paths { output, sources })
+}
+
+fn resolve_output(job: &Job, base: &Path) -> Result<Output> {
     job.validate()?;
     if job.destination_kind == DestinationKind::Nas {
         nas::validate_path(&job.destination)?;
     }
     let destination = resolve_directory(base, &job.destination).context("backup destination")?;
-    let sources = resolve_sources(job, base)?;
-    for source in &sources {
-        ensure!(
-            !destination.starts_with(source),
-            "destination {} is inside source {}",
-            destination.display(),
-            source.display()
-        );
-    }
-    Ok(Paths {
-        sources,
+    Ok(Output {
         share: if job.destination_kind == DestinationKind::Nas {
             Some(nas::open(&destination)?)
         } else {
@@ -146,21 +221,38 @@ fn resolve_directory(base: &Path, path: &Path) -> Result<PathBuf> {
     Ok(directory)
 }
 
-fn copy_tree(source: &Path, destination: &Path, exclusions: &GlobSet) -> Result<()> {
+fn copy_tree(
+    source: &Path,
+    destination: &Path,
+    exclusions: &GlobSet,
+    verify: bool,
+    index: usize,
+    manifest: &mut integrity::Manifest,
+) -> Result<()> {
     for entry in entries(source, exclusions) {
         let entry = entry?;
         let target = destination.join(&entry.relative);
         if entry.directory {
             fs::create_dir(&target)
                 .with_context(|| format!("create backup folder {}", target.display()))?;
+            manifest.push(index, &entry.relative, None);
         } else {
-            let mut input = File::open(&entry.path)
+            let input = File::open(&entry.path)
                 .with_context(|| format!("open {}", entry.path.display()))?;
-            let mut output = File::create_new(&target)
+            let output = File::create_new(&target)
                 .with_context(|| format!("create backup file {}", target.display()))?;
-            io::copy(&mut input, &mut output).with_context(|| {
+            let checksum = integrity::copy(input, output).with_context(|| {
                 format!("copy {} to {}", entry.path.display(), target.display())
             })?;
+            if verify {
+                let saved = integrity::copy(File::open(&target)?, io::sink())?;
+                ensure!(
+                    saved == checksum,
+                    "verify copied backup file {}",
+                    target.display()
+                );
+            }
+            manifest.push(index, &entry.relative, Some(checksum));
         }
     }
 
@@ -182,10 +274,11 @@ pub fn entries<'a>(
         .into_iter()
         .filter_entry(move |entry| {
             entry.depth() == 0
-                || entry
-                    .path()
-                    .strip_prefix(source)
-                    .is_ok_and(|relative| !exclusions.is_match(relative))
+                || (!recovery::generated_recovery_name(entry.file_name())
+                    && entry
+                        .path()
+                        .strip_prefix(source)
+                        .is_ok_and(|relative| !exclusions.is_match(relative)))
         })
         .map(move |entry| {
             let path = entry

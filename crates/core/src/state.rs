@@ -12,6 +12,14 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     pub job: crate::Job,
     pub interval_minutes: Option<NonZeroU32>,
+    #[serde(default)]
+    pub recovery: RecoveryOptions,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct RecoveryOptions {
+    pub on_start: bool,
+    pub review_changes: bool,
 }
 
 impl Settings {
@@ -25,6 +33,7 @@ impl Settings {
 pub enum Operation {
     CheckDestination,
     Backup,
+    Repair,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -43,6 +52,24 @@ pub struct State {
     pub pending: Option<Operation>,
     pub active: Option<Operation>,
     pub last_report: Option<Report>,
+    #[serde(default)]
+    pub last_repair: Option<Report>,
+    #[serde(default)]
+    pub last_snapshot: Option<SnapshotReceipt>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SnapshotReceipt {
+    pub name: String,
+    pub job: crate::Job,
+    pub manifest_size: u64,
+    pub manifest_digest: [u8; 32],
+}
+
+pub struct Work {
+    pub operation: Operation,
+    pub settings: Settings,
+    pub snapshot: Option<SnapshotReceipt>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -55,6 +82,17 @@ pub enum GuiMode {
 impl State {
     pub fn busy(&self) -> bool {
         self.pending.is_some() || self.active.is_some()
+    }
+
+    pub fn repair_available(&self) -> bool {
+        self.repair_snapshot().is_some()
+    }
+
+    fn repair_snapshot(&self) -> Option<&SnapshotReceipt> {
+        let settings = self.settings.as_ref()?;
+        self.last_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.job.same_locations(&settings.job))
     }
 }
 
@@ -125,6 +163,13 @@ impl Store {
         );
         self.update(|state| {
             ensure!(!state.busy(), "wait for the current operation to finish");
+            if state
+                .settings
+                .as_ref()
+                .is_some_and(|previous| !previous.job.same_locations(&settings.job))
+            {
+                state.last_repair = None;
+            }
             state.next_run = settings.next_run(now());
             state.settings = Some(settings);
             state.last_report = None;
@@ -136,6 +181,12 @@ impl Store {
         self.update(|state| {
             ensure!(state.settings.is_some(), "save a backup job first");
             ensure!(!state.busy(), "wait for the current operation to finish");
+            if operation == Operation::Repair {
+                ensure!(
+                    state.repair_available(),
+                    "run a new backup for these folders before repairing files"
+                );
+            }
             state.pending = Some(operation);
             Ok(state.clone())
         })
@@ -146,11 +197,14 @@ impl Store {
             .try_worker_lock()?
             .context("the backup service is already running")?;
         if let Some(operation) = self.load()?.active {
-            self.finish(Report {
-                operation,
-                success: false,
-                message: "The service stopped before the operation completed.".into(),
-            })?;
+            self.finish(
+                Report {
+                    operation,
+                    success: false,
+                    message: "The service stopped before the operation completed.".into(),
+                },
+                None,
+            )?;
         }
         Ok(lock)
     }
@@ -159,7 +213,41 @@ impl Store {
         Ok(self.try_worker_lock()?.is_none())
     }
 
-    pub fn claim(&self) -> Result<Option<(Operation, crate::Job)>> {
+    pub fn claim_startup_repair(&self) -> Result<Option<Work>> {
+        let state = self.load()?;
+        if !state.repair_available()
+            || !state
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.recovery.on_start)
+        {
+            return Ok(None);
+        }
+        self.update(|state| {
+            ensure!(state.active.is_none(), "another operation is active");
+            let Some(settings) = state
+                .settings
+                .clone()
+                .filter(|settings| settings.recovery.on_start)
+            else {
+                return Ok(None);
+            };
+            let Some(snapshot) = state.repair_snapshot().cloned() else {
+                return Ok(None);
+            };
+            state.active = Some(Operation::Repair);
+            if state.pending == Some(Operation::Repair) {
+                state.pending = None;
+            }
+            Ok(Some(Work {
+                operation: Operation::Repair,
+                settings,
+                snapshot: Some(snapshot),
+            }))
+        })
+    }
+
+    pub fn claim(&self) -> Result<Option<Work>> {
         let state = self.load()?;
         if state.pending.is_none() && state.next_run.is_none_or(|time| time > now()) {
             return Ok(None);
@@ -167,7 +255,7 @@ impl Store {
 
         self.update(|state| {
             ensure!(state.active.is_none(), "another operation is active");
-            let settings = state.settings.as_ref().context("backup job is missing")?;
+            let settings = state.settings.clone().context("backup job is missing")?;
             let operation = state.pending.take().or_else(|| {
                 state
                     .next_run
@@ -175,11 +263,15 @@ impl Store {
                     .map(|_| Operation::Backup)
             });
             state.active = operation;
-            Ok(operation.map(|operation| (operation, settings.job.clone())))
+            Ok(operation.map(|operation| Work {
+                operation,
+                settings,
+                snapshot: state.repair_snapshot().cloned(),
+            }))
         })
     }
 
-    pub fn finish(&self, report: Report) -> Result<()> {
+    pub fn finish(&self, report: Report, snapshot: Option<SnapshotReceipt>) -> Result<()> {
         self.update(|state| {
             ensure!(
                 state.active == Some(report.operation),
@@ -190,6 +282,14 @@ impl Store {
                     .settings
                     .as_ref()
                     .and_then(|settings| settings.next_run(now()));
+                if report.success
+                    && let Some(snapshot) = snapshot
+                {
+                    state.last_snapshot = Some(snapshot);
+                }
+            }
+            if report.operation == Operation::Repair {
+                state.last_repair = Some(report.clone());
             }
             state.active = None;
             state.last_report = Some(report);
@@ -282,6 +382,7 @@ mod tests {
         store.save(Settings {
             job: crate::Job::local(vec![source], destination),
             interval_minutes: NonZeroU32::new(1),
+            recovery: RecoveryOptions::default(),
         })?;
         assert!(store.claim()?.is_none());
 
@@ -290,13 +391,16 @@ mod tests {
             Ok(())
         })?;
         let _worker = store.start_worker()?;
-        assert_eq!(store.claim()?.unwrap().0, Operation::Backup);
+        assert_eq!(store.claim()?.unwrap().operation, Operation::Backup);
         assert!(store.request(Operation::Backup).is_err());
-        store.finish(Report {
-            operation: Operation::Backup,
-            success: true,
-            message: String::new(),
-        })?;
+        store.finish(
+            Report {
+                operation: Operation::Backup,
+                success: true,
+                message: String::new(),
+            },
+            None,
+        )?;
         assert!(store.load()?.next_run.unwrap() > now());
         assert!(store.claim()?.is_none());
         Ok(())
