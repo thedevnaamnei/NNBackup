@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=NNBackup
+Comment=Configure and manage backup jobs
+Exec=nnbackup-gui
+Icon=nnbackup
+Terminal=false
+Categories=Utility;Archiving;
