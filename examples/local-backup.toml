@@ -1,0 +1,5 @@
+# Create these folders next to this file before running the job.
+version = 1
+sources = ["source"]
+destination = "backups"
+verify_copy = true
