@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "nnbackup-core"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "nnbackup-gui"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "nnbackup-service"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "cap-fs-ext",

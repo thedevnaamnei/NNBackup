@@ -4,7 +4,7 @@
 
 No Nonsense Backup automatically backs up your files on Windows or Linux to a local drive, a NAS share, or a remote server over SSH. No cloud service or subscription required.
 
-NNBackup is a development preview available to build from source. Installers are in development.
+NNBackup is a development preview. Download a portable build from [GitHub Releases](https://github.com/thedevnaamnei/NNBackup/releases) or build from source. Installers are in development.
 
 ## Planned OS support
 
@@ -16,7 +16,9 @@ Release notes will list the OS versions and CPU architectures verified for each 
 
 ## Try the preview
 
-Install [the build prerequisites](docs/building.md#prerequisites), then run these commands from the repository root.
+Extract the release archive and open `nnbackup-gui.exe` on Windows or run `./nnbackup-gui` on Linux. Keep the GUI and service executables in the same folder.
+
+To build from source, install [the build prerequisites](docs/building.md#prerequisites) and run these commands from the repository root.
 
 ```sh
 cargo build --locked --workspace

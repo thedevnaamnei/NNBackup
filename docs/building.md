@@ -53,6 +53,6 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
-[GitHub Actions](../.github/workflows/build.yml) runs these checks and a native build on standard Windows and Ubuntu runners. For a public repository, these standard runners are included on GitHub Free. The workflow uses read-only repository permissions and runs without signing credentials. It also offers a manual optimized build from the Actions tab. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+[GitHub Actions](../.github/workflows/build.yml) runs these checks and a native build on standard Windows and Ubuntu runners. For a public repository, these standard runners are included on GitHub Free. The workflow uses read-only repository permissions and runs without signing credentials. Select **Run workflow** and enable **Also build optimized executables** to run a backup smoke test with the optimized service and download the executables for each platform from the completed run. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
 
 The CI jobs check compilation and automated tests. Installed service startup, live network destinations, and restore on the planned OS versions are covered by the [release test plan](development-plan.md#release-checks).
