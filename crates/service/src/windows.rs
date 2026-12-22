@@ -45,10 +45,18 @@ fn serve() -> Result<()> {
     };
     status.set_service_status(running.clone())?;
 
-    let _ = stopped.recv();
+    let result = crate::worker::run(stopped);
+    if let Err(error) = &result {
+        eprintln!("nnbackup-service: {error:#}");
+    }
     status.set_service_status(ServiceStatus {
         current_state: ServiceState::Stopped,
         controls_accepted: ServiceControlAccept::empty(),
+        exit_code: if result.is_ok() {
+            ServiceExitCode::Win32(0)
+        } else {
+            ServiceExitCode::ServiceSpecific(1)
+        },
         ..running
     })
 }

@@ -16,10 +16,11 @@ Release testing prioritizes Windows editions that still receive security updates
 
 Install stable Rust with Cargo. From the repository root, build both executables with `cargo build --locked --workspace`.
 
-- Open the desktop prototype with `cargo run --locked -p nnbackup-gui`.
-- Start the service in the foreground with `cargo run --locked -p nnbackup-service -- run`. Press Ctrl+C to stop it.
+- Open the desktop prototype with `cargo run --locked -p nnbackup-gui`. Select **Start service**, enter one absolute source folder per line and an existing destination folder, then select **Save job**. Use **Test destination** and **Run backup** to check the setup.
+- Enter a positive interval in minutes to run the saved job automatically while the service is running. Leave the interval blank for manual backups. The background service keeps running when the GUI closes. The prototype stores one job per user.
+- For terminal logs, start the service with `cargo run --locked -p nnbackup-service -- run` before opening the GUI. Press Ctrl+C to shut it down after the current operation.
 
-The service can also run in the background. On Windows, register it with the Service Control Manager as `NNBackup` and pass `--service` to the executable. On Linux, the [example systemd user unit](packaging/linux/systemd/nnbackup.service) supervises the same executable and expects it at `/usr/bin/nnbackup-service`.
+For managed startup, the [example systemd user unit](packaging/linux/systemd/nnbackup.service) supervises the executable at `/usr/bin/nnbackup-service`. The Windows Service Control Manager entry point is `nnbackup-service --service`, registered as `NNBackup`. The service uses the job store of the account it runs under. Run the GUI and the prototype service under the same account to share settings.
 
 On Linux, the [desktop launcher](packaging/linux/nnbackup.desktop) uses the SVG as `hicolor/scalable/apps/nnbackup.svg` under the install prefix's `share/icons` directory. Windows builds embed the multi-size ICO in the GUI executable.
 

@@ -7,6 +7,7 @@ use std::sync::mpsc;
 mod backup;
 #[cfg(windows)]
 mod windows;
+mod worker;
 
 const USAGE: &str = "Usage: nnbackup-service [run | backup <job.toml> | --help | --version]\n\n\
                      Run in the foreground with `nnbackup-service run`. Stop with Ctrl+C.\n\
@@ -27,7 +28,7 @@ fn main() -> ExitCode {
             }
         }
         (Some(command), Some(job), None) if command == "backup" => {
-            match backup::run(Path::new(job)) {
+            match backup::run_file(Path::new(job)) {
                 Ok(snapshot) => println!("Backup saved to {}", snapshot.display()),
                 Err(error) => {
                     eprintln!("nnbackup-service: {error:#}");
@@ -57,8 +58,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         let _ = shutdown.try_send(());
     })?;
 
-    println!("NNBackup service started.");
-    stopped.recv()?;
-    println!("NNBackup service stopped.");
+    worker::run(stopped)?;
     Ok(())
 }

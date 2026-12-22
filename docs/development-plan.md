@@ -14,7 +14,7 @@ A job specifies its source folders, destination, and schedule. The desktop app s
 
 ## Implementation order
 
-1. Define the job format and local service interface. Add local drive backups and an on-demand run that can be verified by restoring sample files.
-2. Connect the Iced forms to the service for saving jobs, testing destinations, running a job, and viewing results. Add scheduling and prevent a second execution of the same job while it is running.
-3. Add NAS and SFTP destinations. Test permissions, unavailable destinations, and interrupted transfers. Keep the last successful backup intact when a run fails, and record enough detail for users to diagnose the failure.
+1. Deliver a local-drive prototype. Save a job from the Iced desktop app, test the destination, run manually or at an interval, and confirm that the copied files can be restored. The service owns execution and serializes operations on the job.
+2. Add NAS destinations over Windows UNC paths and Linux-mounted SMB or NFS shares. Verify access as the service account, including unavailable shares and interrupted writes.
+3. Add remote SSH destinations over SFTP. Verify authentication, host identity, and interrupted transfers. Preserve the last successful snapshot when a run fails.
 4. Package the GUI and service for Windows and Linux. Verify installation, background startup, upgrades, and backup and restore on the release test matrix.

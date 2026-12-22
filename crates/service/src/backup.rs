@@ -1,47 +1,43 @@
 use std::fs::{self, File, Metadata};
 use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use nnbackup_core::Job;
 use walkdir::WalkDir;
 
-const JOB_FORMAT_VERSION: u32 = 1;
 const STAGING_PREFIX: &str = ".nnbackup-partial-";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Job {
-    version: u32,
-    sources: Vec<PathBuf>,
-    destination: PathBuf,
-}
-
-pub fn run(job_path: &Path) -> Result<PathBuf> {
+pub fn run_file(job_path: &Path) -> Result<PathBuf> {
     let config = fs::read_to_string(job_path)
         .with_context(|| format!("read job file {}", job_path.display()))?;
-    let job: Job = toml::from_str(&config).context("parse backup job")?;
-    ensure!(
-        job.version == JOB_FORMAT_VERSION,
-        "unsupported backup job version {} (expected {JOB_FORMAT_VERSION})",
-        job.version
-    );
-    ensure!(!job.sources.is_empty(), "the job has no source folders");
-
+    let job = Job::parse(&config)?;
     let base = job_path.parent().unwrap_or_else(|| Path::new("."));
-    let destination = resolve_directory(base, &job.destination).context("backup destination")?;
-    let mut sources = Vec::with_capacity(job.sources.len());
-    for source in &job.sources {
-        let source = resolve_directory(base, source).context("backup source")?;
-        ensure!(
-            !destination.starts_with(&source),
-            "destination {} is inside source {}",
-            destination.display(),
-            source.display()
-        );
-        sources.push(source);
-    }
+    copy_snapshot(&job, base, &config)
+}
 
+pub fn run(job: &Job) -> Result<PathBuf> {
+    copy_snapshot(job, Path::new("."), &job.to_toml()?)
+}
+
+pub fn check_destination(job: &Job) -> Result<()> {
+    let destination = resolve_paths(job, Path::new("."))?.destination;
+    let mut probe = tempfile::Builder::new()
+        .prefix(".nnbackup-check-")
+        .tempfile_in(&destination)
+        .with_context(|| format!("create a test file in {}", destination.display()))?;
+    probe
+        .write_all(b"NNBackup destination check")
+        .with_context(|| format!("write a test file in {}", destination.display()))?;
+    probe.close().context("remove destination test file")
+}
+
+fn copy_snapshot(job: &Job, base: &Path, config: &str) -> Result<PathBuf> {
+    let Paths {
+        sources,
+        destination,
+    } = resolve_paths(job, base)?;
     let staging = tempfile::Builder::new()
         .prefix(STAGING_PREFIX)
         .tempdir_in(&destination)
@@ -70,6 +66,31 @@ pub fn run(job_path: &Path) -> Result<PathBuf> {
     let _ = staging.keep();
 
     Ok(snapshot)
+}
+
+struct Paths {
+    sources: Vec<PathBuf>,
+    destination: PathBuf,
+}
+
+fn resolve_paths(job: &Job, base: &Path) -> Result<Paths> {
+    job.validate()?;
+    let destination = resolve_directory(base, &job.destination).context("backup destination")?;
+    let mut sources = Vec::with_capacity(job.sources.len());
+    for source in &job.sources {
+        let source = resolve_directory(base, source).context("backup source")?;
+        ensure!(
+            !destination.starts_with(&source),
+            "destination {} is inside source {}",
+            destination.display(),
+            source.display()
+        );
+        sources.push(source);
+    }
+    Ok(Paths {
+        sources,
+        destination,
+    })
 }
 
 fn resolve_directory(base: &Path, path: &Path) -> Result<PathBuf> {
