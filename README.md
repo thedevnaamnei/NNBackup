@@ -38,6 +38,12 @@ Run it with `cargo run --locked -p nnbackup-service -- backup path/to/job.toml`.
 
 The [development plan](docs/development-plan.md) covers the GUI configuration flow, scheduling, and network destinations.
 
+### Back up to a NAS share
+
+Choose **NAS share** in the desktop app. On Windows, enter a UNC path such as `\\server\share\backups`. On Linux, mount the SMB or NFS share and enter its absolute path, such as `/mnt/nas/backups`. Grant the account running the service access to the share, then use **Test destination** before enabling a schedule.
+
+For command-line jobs, add `destination_kind = "nas"` to the job file and use the same destination path. For a Windows UNC path in TOML, use a single-quoted string such as `'\\server\share\backups'`.
+
 ## License
 
 The NNBackup documentation © 2026 by [Sayantan Bakshi](https://naamnei.dev) is licensed under [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International](https://creativecommons.org/licenses/by-nc-sa/4.0/). See [LICENSE](LICENSE) for the full terms.

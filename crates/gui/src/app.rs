@@ -5,14 +5,17 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use iced::widget::{button, column, container, row, scrollable, text, text_editor, text_input};
+use iced::widget::{
+    button, column, container, pick_list, row, scrollable, text, text_editor, text_input,
+};
 use iced::{Alignment, Element, Fill, Subscription, time};
-use nnbackup_core::{Job, Operation, Settings, State, Store, now};
+use nnbackup_core::{DestinationKind, Job, Operation, Settings, State, Store, now};
 
 #[derive(Clone, Debug)]
 pub enum Message {
     Sources(text_editor::Action),
     Destination(String),
+    DestinationKind(DestinationKind),
     Interval(String),
     Save,
     Run(Operation),
@@ -25,6 +28,7 @@ pub struct App {
     state: State,
     sources: text_editor::Content,
     destination: String,
+    destination_kind: DestinationKind,
     interval: String,
     dirty: bool,
     running: bool,
@@ -40,6 +44,7 @@ impl App {
             state: State::default(),
             sources: text_editor::Content::new(),
             destination: String::new(),
+            destination_kind: DestinationKind::Local,
             interval: String::new(),
             dirty: false,
             running: false,
@@ -64,6 +69,11 @@ impl App {
             }
             Message::Destination(path) => {
                 self.destination = path;
+                self.dirty = true;
+                return;
+            }
+            Message::DestinationKind(kind) => {
+                self.destination_kind = kind;
                 self.dirty = true;
                 return;
             }
@@ -108,7 +118,11 @@ impl App {
             )
         };
         self.state = self.store.save(Settings {
-            job: Job::local(sources, PathBuf::from(self.destination.trim())),
+            job: Job::new(
+                sources,
+                PathBuf::from(self.destination.trim()),
+                self.destination_kind,
+            ),
             interval_minutes,
         })?;
         self.dirty = false;
@@ -153,6 +167,7 @@ impl App {
                         self.sources = text_editor::Content::with_text(&paths);
                     }
                     self.destination = settings.job.destination.display().to_string();
+                    self.destination_kind = settings.job.destination_kind;
                     self.interval = settings
                         .interval_minutes
                         .map(|minutes| minutes.to_string())
@@ -186,14 +201,24 @@ impl App {
         } else {
             "Service stopped"
         };
+        let hint = match self.destination_kind {
+            DestinationKind::Local => "Absolute folder path",
+            DestinationKind::Nas if cfg!(windows) => r"\\server\share\folder",
+            DestinationKind::Nas => "/mnt/nas/folder",
+        };
         let mut job = column![
             text("Source folders").size(16),
             text_editor(&self.sources)
                 .placeholder("One absolute folder path per line")
                 .height(110)
                 .on_action(Message::Sources),
-            text("Destination folder").size(16),
-            text_input("Absolute folder path", &self.destination).on_input(Message::Destination),
+            text("Destination").size(16),
+            pick_list(
+                [DestinationKind::Local, DestinationKind::Nas],
+                Some(self.destination_kind),
+                Message::DestinationKind
+            ),
+            text_input(hint, &self.destination).on_input(Message::Destination),
             text("Run every (minutes)").size(16),
             text_input("Leave blank for manual backups", &self.interval)
                 .on_input(Message::Interval),

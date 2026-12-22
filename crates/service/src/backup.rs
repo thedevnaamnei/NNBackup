@@ -4,8 +4,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use nnbackup_core::Job;
+use nnbackup_core::{DestinationKind, Job};
 use walkdir::WalkDir;
+
+use crate::nas;
 
 const STAGING_PREFIX: &str = ".nnbackup-partial-";
 
@@ -22,28 +24,31 @@ pub fn run(job: &Job) -> Result<PathBuf> {
 }
 
 pub fn check_destination(job: &Job) -> Result<()> {
-    let destination = resolve_paths(job, Path::new("."))?.destination;
+    let paths = resolve_paths(job, Path::new("."))?;
+    let destination = paths.destination.display();
     let mut probe = tempfile::Builder::new()
         .prefix(".nnbackup-check-")
-        .tempfile_in(&destination)
-        .with_context(|| format!("create a test file in {}", destination.display()))?;
+        .tempfile_in(paths.output_root())
+        .with_context(|| format!("create a test file in {destination}"))?;
     probe
         .write_all(b"NNBackup destination check")
-        .with_context(|| format!("write a test file in {}", destination.display()))?;
+        .with_context(|| format!("write a test file in {destination}"))?;
     probe.close().context("remove destination test file")
 }
 
 fn copy_snapshot(job: &Job, base: &Path, config: &str) -> Result<PathBuf> {
-    let Paths {
-        sources,
-        destination,
-    } = resolve_paths(job, base)?;
+    let paths = resolve_paths(job, base)?;
     let staging = tempfile::Builder::new()
         .prefix(STAGING_PREFIX)
-        .tempdir_in(&destination)
-        .with_context(|| format!("create staging directory in {}", destination.display()))?;
+        .tempdir_in(paths.output_root())
+        .with_context(|| {
+            format!(
+                "create staging directory in {}",
+                paths.destination.display()
+            )
+        })?;
 
-    for (index, source) in sources.iter().enumerate() {
+    for (index, source) in paths.sources.iter().enumerate() {
         let folder = staging.path().join(format!("source-{}", index + 1));
         copy_tree(source, &folder)?;
     }
@@ -55,26 +60,40 @@ fn copy_snapshot(job: &Job, base: &Path, config: &str) -> Result<PathBuf> {
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix(STAGING_PREFIX))
         .context("identify staging directory")?;
-    let snapshot = destination.join(format!("backup-{id}"));
+    let name = format!("backup-{id}");
+    let snapshot = paths.output_root().join(&name);
+    let display_path = paths.destination.join(&name);
     ensure!(
         !snapshot.try_exists()?,
         "snapshot path {} already exists",
-        snapshot.display()
+        display_path.display()
     );
     fs::rename(staging.path(), &snapshot)
-        .with_context(|| format!("publish snapshot {}", snapshot.display()))?;
+        .with_context(|| format!("publish snapshot {}", display_path.display()))?;
     let _ = staging.keep();
 
-    Ok(snapshot)
+    Ok(display_path)
 }
 
 struct Paths {
     sources: Vec<PathBuf>,
     destination: PathBuf,
+    share: Option<nas::Share>,
+}
+
+impl Paths {
+    fn output_root(&self) -> &Path {
+        self.share
+            .as_ref()
+            .map_or(&self.destination, |share| &share.root)
+    }
 }
 
 fn resolve_paths(job: &Job, base: &Path) -> Result<Paths> {
     job.validate()?;
+    if job.destination_kind == DestinationKind::Nas {
+        nas::validate_path(&job.destination)?;
+    }
     let destination = resolve_directory(base, &job.destination).context("backup destination")?;
     let mut sources = Vec::with_capacity(job.sources.len());
     for source in &job.sources {
@@ -89,6 +108,11 @@ fn resolve_paths(job: &Job, base: &Path) -> Result<Paths> {
     }
     Ok(Paths {
         sources,
+        share: if job.destination_kind == DestinationKind::Nas {
+            Some(nas::open(&destination)?)
+        } else {
+            None
+        },
         destination,
     })
 }

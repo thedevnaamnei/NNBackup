@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 
 mod backup;
+mod nas;
 #[cfg(windows)]
 mod windows;
 mod worker;
