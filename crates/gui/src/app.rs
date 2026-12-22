@@ -1,5 +1,5 @@
 use std::env;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -9,18 +9,90 @@ use iced::widget::{
     button, column, container, pick_list, row, scrollable, text, text_editor, text_input,
 };
 use iced::{Alignment, Element, Fill, Subscription, time};
-use nnbackup_core::{DestinationKind, Job, Operation, Settings, State, Store, now};
+use nnbackup_core::{DestinationKind, Job, Operation, Settings, SshSettings, State, Store, now};
 
 #[derive(Clone, Debug)]
 pub enum Message {
     Sources(text_editor::Action),
     Destination(String),
     DestinationKind(DestinationKind),
+    Ssh(SshField, String),
     Interval(String),
     Save,
     Run(Operation),
     StartService,
     Refresh,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SshField {
+    Host,
+    Port,
+    Username,
+    Identity,
+    KnownHosts,
+}
+
+#[derive(Default)]
+struct SshInputs {
+    host: String,
+    port: String,
+    username: String,
+    identity: String,
+    known_hosts: String,
+}
+
+impl SshInputs {
+    fn settings(&self) -> Result<SshSettings> {
+        let port = self.port.trim();
+        Ok(SshSettings {
+            host: self.host.trim().to_owned(),
+            port: if port.is_empty() {
+                SshSettings::default_port()
+            } else {
+                port.parse::<NonZeroU16>()
+                    .context("enter an SSH port from 1 to 65535")?
+            },
+            username: self.username.trim().to_owned(),
+            identity_file: PathBuf::from(self.identity.trim()),
+            known_hosts: PathBuf::from(self.known_hosts.trim()),
+        })
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        column![
+            row![
+                column![
+                    text("SSH host"),
+                    text_input("Host or IP address", &self.host)
+                        .on_input(|value| Message::Ssh(SshField::Host, value))
+                ]
+                .spacing(5),
+                column![
+                    text("Port"),
+                    text_input("22", &self.port)
+                        .on_input(|value| Message::Ssh(SshField::Port, value))
+                ]
+                .spacing(5)
+                .width(95),
+            ]
+            .spacing(8),
+            text("SSH username"),
+            text_input("Account on the remote host", &self.username)
+                .on_input(|value| Message::Ssh(SshField::Username, value)),
+            text("Private key file"),
+            text_input("Absolute path to the SSH identity", &self.identity)
+                .on_input(|value| Message::Ssh(SshField::Identity, value)),
+            text("Known-hosts file"),
+            text_input(
+                "Absolute path with the verified host key",
+                &self.known_hosts
+            )
+            .on_input(|value| Message::Ssh(SshField::KnownHosts, value)),
+        ]
+        .spacing(7)
+        .into()
+    }
 }
 
 pub struct App {
@@ -29,6 +101,7 @@ pub struct App {
     sources: text_editor::Content,
     destination: String,
     destination_kind: DestinationKind,
+    ssh: SshInputs,
     interval: String,
     dirty: bool,
     running: bool,
@@ -45,6 +118,7 @@ impl App {
             sources: text_editor::Content::new(),
             destination: String::new(),
             destination_kind: DestinationKind::Local,
+            ssh: SshInputs::default(),
             interval: String::new(),
             dirty: false,
             running: false,
@@ -74,6 +148,17 @@ impl App {
             }
             Message::DestinationKind(kind) => {
                 self.destination_kind = kind;
+                self.dirty = true;
+                return;
+            }
+            Message::Ssh(field, value) => {
+                match field {
+                    SshField::Host => self.ssh.host = value,
+                    SshField::Port => self.ssh.port = value,
+                    SshField::Username => self.ssh.username = value,
+                    SshField::Identity => self.ssh.identity = value,
+                    SshField::KnownHosts => self.ssh.known_hosts = value,
+                }
                 self.dirty = true;
                 return;
             }
@@ -117,12 +202,16 @@ impl App {
                     .context("enter a positive number of minutes for the interval")?,
             )
         };
+        let mut job = Job::new(
+            sources,
+            PathBuf::from(self.destination.trim()),
+            self.destination_kind,
+        );
+        if self.destination_kind == DestinationKind::Ssh {
+            job.ssh = Some(self.ssh.settings()?);
+        }
         self.state = self.store.save(Settings {
-            job: Job::new(
-                sources,
-                PathBuf::from(self.destination.trim()),
-                self.destination_kind,
-            ),
+            job,
             interval_minutes,
         })?;
         self.dirty = false;
@@ -168,6 +257,15 @@ impl App {
                     }
                     self.destination = settings.job.destination.display().to_string();
                     self.destination_kind = settings.job.destination_kind;
+                    if let Some(ssh) = &settings.job.ssh {
+                        self.ssh = SshInputs {
+                            host: ssh.host.clone(),
+                            port: ssh.port.to_string(),
+                            username: ssh.username.clone(),
+                            identity: ssh.identity_file.display().to_string(),
+                            known_hosts: ssh.known_hosts.display().to_string(),
+                        };
+                    }
                     self.interval = settings
                         .interval_minutes
                         .map(|minutes| minutes.to_string())
@@ -205,6 +303,7 @@ impl App {
             DestinationKind::Local => "Absolute folder path",
             DestinationKind::Nas if cfg!(windows) => r"\\server\share\folder",
             DestinationKind::Nas => "/mnt/nas/folder",
+            DestinationKind::Ssh => "/backups",
         };
         let mut job = column![
             text("Source folders").size(16),
@@ -214,25 +313,38 @@ impl App {
                 .on_action(Message::Sources),
             text("Destination").size(16),
             pick_list(
-                [DestinationKind::Local, DestinationKind::Nas],
+                [
+                    DestinationKind::Local,
+                    DestinationKind::Nas,
+                    DestinationKind::Ssh
+                ],
                 Some(self.destination_kind),
                 Message::DestinationKind
             ),
             text_input(hint, &self.destination).on_input(Message::Destination),
-            text("Run every (minutes)").size(16),
-            text_input("Leave blank for manual backups", &self.interval)
-                .on_input(Message::Interval),
-            row![
-                button("Save job").on_press_maybe((!busy && self.dirty).then_some(Message::Save)),
-                button("Test destination")
-                    .on_press_maybe(ready.then_some(Message::Run(Operation::CheckDestination))),
-                button("Run backup")
-                    .on_press_maybe(ready.then_some(Message::Run(Operation::Backup))),
-            ]
-            .spacing(8)
-            .wrap(),
         ]
         .spacing(10);
+        if self.destination_kind == DestinationKind::Ssh {
+            job = job.push(self.ssh.view());
+        }
+        job = job.push(
+            column![
+                text("Run every (minutes)").size(16),
+                text_input("Leave blank for manual backups", &self.interval)
+                    .on_input(Message::Interval),
+                row![
+                    button("Save job")
+                        .on_press_maybe((!busy && self.dirty).then_some(Message::Save)),
+                    button("Test destination")
+                        .on_press_maybe(ready.then_some(Message::Run(Operation::CheckDestination))),
+                    button("Run backup")
+                        .on_press_maybe(ready.then_some(Message::Run(Operation::Backup))),
+                ]
+                .spacing(8)
+                .wrap(),
+            ]
+            .spacing(10),
+        );
 
         if let Some(notice) = &self.notice {
             job = job.push(text(notice));

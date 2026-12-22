@@ -103,7 +103,8 @@ impl Store {
             "use absolute paths for the source folders"
         );
         ensure!(
-            settings.job.destination.is_absolute(),
+            settings.job.destination_kind == crate::DestinationKind::Ssh
+                || settings.job.destination.is_absolute(),
             "use an absolute path for the destination folder"
         );
         self.update(|state| {

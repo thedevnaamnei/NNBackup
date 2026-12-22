@@ -6,6 +6,7 @@ use std::sync::mpsc;
 
 mod backup;
 mod nas;
+mod ssh;
 #[cfg(windows)]
 mod windows;
 mod worker;
@@ -30,7 +31,7 @@ fn main() -> ExitCode {
         }
         (Some(command), Some(job), None) if command == "backup" => {
             match backup::run_file(Path::new(job)) {
-                Ok(snapshot) => println!("Backup saved to {}", snapshot.display()),
+                Ok(snapshot) => println!("Backup saved to {snapshot}"),
                 Err(error) => {
                     eprintln!("nnbackup-service: {error:#}");
                     return ExitCode::FAILURE;

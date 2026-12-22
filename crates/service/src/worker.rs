@@ -21,8 +21,9 @@ pub fn run(stopped: Receiver<()>) -> Result<()> {
             let result = match operation {
                 Operation::CheckDestination => backup::check_destination(&job)
                     .map(|()| format!("Destination is writable: {}", job.destination.display())),
-                Operation::Backup => backup::run(&job)
-                    .map(|snapshot| format!("Backup saved to {}", snapshot.display())),
+                Operation::Backup => {
+                    backup::run(&job).map(|snapshot| format!("Backup saved to {snapshot}"))
+                }
             };
             let success = result.is_ok();
             let message = result.unwrap_or_else(|error| format!("{error:#}"));

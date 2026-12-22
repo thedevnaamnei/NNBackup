@@ -1,4 +1,6 @@
 use std::fmt;
+use std::net::IpAddr;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
@@ -12,6 +14,7 @@ pub enum DestinationKind {
     #[default]
     Local,
     Nas,
+    Ssh,
 }
 
 impl fmt::Display for DestinationKind {
@@ -19,7 +22,51 @@ impl fmt::Display for DestinationKind {
         f.write_str(match self {
             Self::Local => "Local drive",
             Self::Nas => "NAS share",
+            Self::Ssh => "SSH server (SFTP)",
         })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshSettings {
+    pub host: String,
+    #[serde(default = "SshSettings::default_port")]
+    pub port: NonZeroU16,
+    pub username: String,
+    pub identity_file: PathBuf,
+    pub known_hosts: PathBuf,
+}
+
+impl SshSettings {
+    pub const fn default_port() -> NonZeroU16 {
+        NonZeroU16::new(22).unwrap()
+    }
+
+    fn validate(&self) -> Result<()> {
+        let is_hostname = !self.host.is_empty()
+            && !self.host.starts_with('-')
+            && self
+                .host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte));
+        ensure!(
+            is_hostname || self.host.parse::<IpAddr>().is_ok(),
+            "enter an SSH hostname or IP address"
+        );
+        ensure!(
+            !self.username.is_empty() && !self.username.chars().any(char::is_control),
+            "enter an SSH username"
+        );
+        ensure!(
+            self.identity_file.is_absolute(),
+            "use an absolute path for the SSH identity file"
+        );
+        ensure!(
+            self.known_hosts.is_absolute(),
+            "use an absolute path for the known-hosts file"
+        );
+        Ok(())
     }
 }
 
@@ -31,6 +78,8 @@ pub struct Job {
     pub destination: PathBuf,
     #[serde(default)]
     pub destination_kind: DestinationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshSettings>,
 }
 
 impl Job {
@@ -48,6 +97,7 @@ impl Job {
             sources,
             destination,
             destination_kind,
+            ssh: None,
         }
     }
 
@@ -72,6 +122,23 @@ impl Job {
             !self.destination.as_os_str().is_empty(),
             "destination folder path is empty"
         );
+        if self.destination_kind == DestinationKind::Ssh {
+            self.ssh
+                .as_ref()
+                .context("SSH connection settings are missing")?
+                .validate()?;
+            ensure!(
+                self.destination
+                    .to_str()
+                    .is_some_and(|path| path.starts_with('/') && !path.contains(['\\', '\0'])),
+                "use an absolute remote folder path such as /backups"
+            );
+        } else {
+            ensure!(
+                self.ssh.is_none(),
+                "SSH connection settings require an SSH destination"
+            );
+        }
         Ok(())
     }
 

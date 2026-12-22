@@ -44,6 +44,23 @@ Choose **NAS share** in the desktop app. On Windows, enter a UNC path such as `\
 
 For command-line jobs, add `destination_kind = "nas"` to the job file and use the same destination path. For a Windows UNC path in TOML, use a single-quoted string such as `'\\server\share\backups'`.
 
+### Back up to a remote SSH server
+
+Install the OpenSSH client and make `ssh` available on the service account's `PATH`. Choose **SSH server (SFTP)** in the desktop app. Enter an existing remote folder restricted to the backup account, the hostname, port, username, and absolute paths to the SSH private key and a `known_hosts` file. Restrict access to the key file to the service account and use a key that works without interactive prompts. Verify the server's host key before placing it in `known_hosts`, then select **Test destination**.
+
+For command-line jobs, set `destination_kind = "ssh"` and give the job an absolute remote `destination`, such as `/backups`. Add the connection settings in a TOML section like this.
+
+```toml
+[ssh]
+host = "backup.example.net"
+port = 22
+username = "backup"
+identity_file = "/home/me/.ssh/nnbackup_key"
+known_hosts = "/home/me/.ssh/known_hosts"
+```
+
+The service streams files into a separate remote staging folder and publishes `backup-*` after all transfers succeed. An interrupted connection can leave a `.nnbackup-partial-*` directory on the server. Restore files by downloading them from a completed snapshot with an SFTP client.
+
 ## License
 
 The NNBackup documentation © 2026 by [Sayantan Bakshi](https://naamnei.dev) is licensed under [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International](https://creativecommons.org/licenses/by-nc-sa/4.0/). See [LICENSE](LICENSE) for the full terms.
