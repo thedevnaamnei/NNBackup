@@ -1,0 +1,9 @@
+[package]
+name = "nnbackup-gui"
+description = "Desktop application for configuring NNBackup"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = ["thread-pool", "tiny-skia", "wayland", "x11"] }

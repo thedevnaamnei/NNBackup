@@ -1,0 +1,10 @@
+[Unit]
+Description=NNBackup background service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/nnbackup-service run
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
